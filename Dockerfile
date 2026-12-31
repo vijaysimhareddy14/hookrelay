@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # ---- build stage: compile wheels (needs no compiler at runtime) ----------------
-FROM python:3.12-slim AS build
+FROM python:3.15-slim AS build
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /src
 COPY pyproject.toml README.md ./
@@ -8,7 +8,7 @@ COPY hookrelay ./hookrelay
 RUN pip wheel --wheel-dir /wheels .
 
 # ---- runtime stage: small image, non-root user ------------------------------------
-FROM python:3.12-slim AS runtime
+FROM python:3.15-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PORT=8000
 RUN useradd --create-home --uid 10001 app
 WORKDIR /app
