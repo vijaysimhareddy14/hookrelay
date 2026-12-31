@@ -1,0 +1,11 @@
+# Extend the default gitleaks rules; allow only test fixtures and documented dev defaults.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test fixtures (incl. the Standard Webhooks test vector) and dev-only placeholders"
+paths = [
+  '''^tests/''',
+  '''^\.env\.example$''',
+  '''^docker-compose\.yml$''',
+]
