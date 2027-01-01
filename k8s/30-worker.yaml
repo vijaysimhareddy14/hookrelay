@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hookrelay-worker
+  namespace: hookrelay
+  labels: { app: hookrelay, component: worker }
+spec:
+  replicas: 2   # consumers in one Redis consumer group: add replicas to add throughput
+  selector:
+    matchLabels: { app: hookrelay, component: worker }
+  template:
+    metadata:
+      labels: { app: hookrelay, component: worker }
+    spec:
+      terminationGracePeriodSeconds: 30   # SIGTERM -> finish in-flight deliveries, then exit
+      securityContext: { runAsNonRoot: true, runAsUser: 10001 }
+      containers:
+        - name: worker
+          image: ghcr.io/vijaysimhareddy14/hookrelay:latest
+          command: ["sh", "./start.sh", "worker"]
+          envFrom:
+            - configMapRef: { name: hookrelay-config }
+            - secretRef: { name: hookrelay-secrets }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { cpu: "1", memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: {} }]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: hookrelay-worker
+  namespace: hookrelay
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: hookrelay-worker }
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }

@@ -1,0 +1,21 @@
+# Apply in order:  kubectl apply -f k8s/
+# Secrets are NOT committed: create them first (see README "Kubernetes").
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hookrelay
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hookrelay-config
+  namespace: hookrelay
+data:
+  HOOKRELAY_ENV: production
+  RATE_LIMIT_PER_S: "50"
+  RATE_LIMIT_BURST: "100"
+  MAX_ATTEMPTS: "8"
+  RETENTION_DAYS: "30"
+  DAILY_EVENT_QUOTA: "0"
+  WORKER_CONCURRENCY: "16"
+  WEB_CONCURRENCY: "2"

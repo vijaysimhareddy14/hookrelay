@@ -1,0 +1,22 @@
+# Requires an ingress controller (e.g. ingress-nginx) and cert-manager for TLS.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hookrelay
+  namespace: hookrelay
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+    nginx.ingress.kubernetes.io/proxy-body-size: 512k
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [hookrelay.example.com]
+      secretName: hookrelay-tls
+  rules:
+    - host: hookrelay.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: hookrelay-api, port: { name: http } }
