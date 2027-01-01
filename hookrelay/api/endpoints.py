@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from anyio import to_thread
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..ids import new_id
-from ..models import Endpoint
+from ..models import Delivery, Endpoint, Event, Outbox
 from ..security import UnsafeURL, generate_endpoint_secret, validate_target_url
 from .deps import Principal, get_session, require
 from .errors import ApiError
+from .events import _request_hash
 from .pagination import paginate
-from .schemas import EndpointCreated, EndpointIn, EndpointOut, EndpointPatch, Page
+from .schemas import EndpointCreated, EndpointIn, EndpointOut, EndpointPatch, EventAccepted, EventIn, Page
 
 router = APIRouter(prefix="/v1/endpoints", tags=["endpoints"])
 
@@ -104,3 +107,42 @@ async def delete(
 ) -> None:
     await session.delete(await _get(session, p, endpoint_id))
     await session.commit()
+
+
+PING_EVENT_TYPE = "hookrelay.ping"
+
+
+@router.post("/{endpoint_id}/test", response_model=EventAccepted, status_code=202)
+async def send_test_event(
+    endpoint_id: str, p: Principal = Depends(require("admin")), session: AsyncSession = Depends(get_session)
+) -> EventAccepted:
+    """Send a signed `hookrelay.ping` to this endpoint only, ignoring its filters,
+    so a customer can check their receiver and signature verification end to end."""
+    ep = await _get(session, p, endpoint_id)
+    if not ep.enabled:
+        raise ApiError(409, "endpoint_disabled", "enable the endpoint before sending a test event")
+    body = EventIn(event_type=PING_EVENT_TYPE, payload={"message": "Test event from HookRelay", "endpoint_id": ep.id})
+    event = Event(
+        id=new_id("evt"),
+        tenant_id=p.tenant_id,
+        event_type=body.event_type,
+        payload=body.payload,
+        idempotency_key=None,
+        request_hash=_request_hash(body),
+    )
+    delivery = Delivery(
+        id=new_id("dlv"),
+        tenant_id=p.tenant_id,
+        event_id=event.id,
+        endpoint_id=ep.id,
+        status="pending",
+        attempts=0,
+        next_attempt_at=datetime.now(UTC),
+    )
+    session.add(event)
+    await session.flush()
+    session.add(delivery)
+    await session.flush()
+    session.add(Outbox(delivery_id=delivery.id))
+    await session.commit()
+    return EventAccepted(id=event.id, deliveries=1)
