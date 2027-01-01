@@ -11,7 +11,21 @@
 | End-to-end, API call → verified at receiver (normal load) | **p50 351 ms** |
 | Saturated throughput on a 2-vCPU box running *everything* (API ×2, worker, Postgres, Redis, receiver, load generator) | 173 events/s in, ~100 deliveries/s out |
 | Forged / tampered webhooks accepted by the sample receiver | **0** |
-| Tests (on real Postgres 16 + Redis 7) | **40**, coverage gate 80% |
+| Tests (on real Postgres 16 + Redis 7) | **54**, 90% coverage (gate 80%) |
+
+## What's new in 0.2
+
+| Feature | API / setting |
+|---|---|
+| Wildcard subscriptions | `"event_types": ["order.*"]` matches `order.paid`, `order.refund.created`, but not `orders.paid` |
+| Test ping | `POST /v1/endpoints/{id}/test` sends a signed `hookrelay.ping` to that endpoint only |
+| Endpoint health | `GET /v1/endpoints/{id}/stats?hours=24`: success rate, p50/p95/p99 latency, circuit state |
+| Bulk replay after an outage | `POST /v1/endpoints/{id}/replay` with `{"since": "2027-01-01T00:00:00Z"}` |
+| Data retention | `RETENTION_DAYS=30`: finished events purged in batches; unfinished work is never deleted |
+| Usage quotas | `DAILY_EVENT_QUOTA=10000`: 429 `quota_exceeded` with `X-Quota-Remaining` and `Retry-After` |
+| Kubernetes | `k8s/`: HPA, PDB, zero-downtime rollouts, migration Job, non-root read-only pods |
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## Architecture
 
@@ -147,18 +161,35 @@ Full example: [`bench/receiver.py`](bench/receiver.py).
 1. Fork or push this repo, then in Render choose **New → Blueprint** and pick it. `render.yaml` creates the web service, Postgres and Key Value (Redis).
 2. Copy the service's **Deploy Hook** URL into the repo secret `RENDER_DEPLOY_HOOK`, and set the repo variable `APP_URL` (e.g. `https://hookrelay-api.onrender.com`). Every green push to `main` now deploys and smoke-tests automatically.
 
+### Kubernetes
+
+```bash
+kubectl apply -f k8s/00-namespace-config.yaml
+kubectl -n hookrelay create secret generic hookrelay-secrets \
+  --from-literal=DATABASE_URL='postgresql+asyncpg://USER:PASS@HOST:5432/hookrelay' \
+  --from-literal=REDIS_URL='redis://HOST:6379/0' \
+  --from-literal=JWT_SECRET="$(openssl rand -hex 32)"
+kubectl apply -f k8s/10-migrate-job.yaml && kubectl -n hookrelay wait --for=condition=complete job/hookrelay-migrate
+kubectl apply -f k8s/
+```
+
+The API and worker scale independently (HPA on CPU). Rolling updates use `maxUnavailable: 0` with readiness on `/readyz`, so deploys don't drop requests. The worker's 30-second grace period lets in-flight deliveries finish. Manifests pass strict schema validation for Kubernetes 1.30.
+
+### Render free tier notes
+
 On the free tier, the worker runs inside the API process (`RUN_EMBEDDED_WORKER=1`) because Render has no free background workers, and migrations run on start. Free instances sleep after 15 minutes idle and free Postgres expires after 30 days. On paid plans, uncomment the separate `worker` service and scale API and workers independently.
 
 ## Tests
 
 ```bash
-pytest -q --cov      # needs Postgres + Redis (see tests/conftest.py for URLs)
+make check           # lint + security + tests (needs Postgres + Redis; `make services` starts them)
 ```
 
 | Group | What's proved |
 |---|---|
 | Security (18) | bcrypt, JWT type confusion, API-key hashing, HMAC tamper/replay/rotation, official signature vector, 8 SSRF cases, backoff bounds, token bucket, config hardening |
 | API (13) | signup/login/refresh, brute-force limit, RBAC, key revocation, **tenant isolation**, fan-out filters, **idempotency incl. 10 concurrent requests**, cursor pagination, limits, health/metrics/request IDs |
+| Features (14) | wildcard matching and validation, ping bypasses filters, stats maths, replay window + filters, retention keeps unfinished work, quota + Retry-After + replay exemption |
 | Worker (9) | signed delivery, retry → success, **DLQ → replay**, **circuit breaker**, 410 Gone, **outbox survives Redis loss**, duplicate messages are harmless, crashed-worker reaper, SSRF at send time |
 
 The concurrency test found a real race: two requests with one Idempotency-Key could hit the unique constraint during an autoflush, outside the handler that turns it into a replay. It's fixed, and the test stays in the suite.
@@ -175,8 +206,9 @@ hookrelay/
 ├── queue.py         Redis Streams + retry schedule
 ├── worker.py        relay, scheduler, consumers, reclaim, graceful shutdown
 ├── observability.py JSON logs + Prometheus metrics
-└── api/             auth, endpoints, events & deliveries, deps (authn/authz), pagination, errors
+└── api/             auth, endpoints (test/stats/replay), events & deliveries, filters, deps, pagination, errors
 migrations/          Alembic
+k8s/                 Kubernetes manifests
 bench/               load test + reference receiver
 ```
 
@@ -184,6 +216,6 @@ bench/               load test + reference receiver
 
 - **At-least-once, not exactly-once.** Exactly-once over HTTP needs the receiver's cooperation anyway, so HookRelay guarantees a stable `webhook-id` for dedupe.
 - **Ordering** is per delivery, not per endpoint. Per-endpoint FIFO would need partitioned streams.
-- Next: React dashboard, OpenTelemetry tracing, per-tenant quotas, payload encryption at rest, Kubernetes manifests with an HPA on queue depth.
+- Next: React dashboard, OpenTelemetry tracing, payload encryption at rest, scaling workers on queue depth (KEDA) instead of CPU.
 
-MIT License
+[Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · MIT License

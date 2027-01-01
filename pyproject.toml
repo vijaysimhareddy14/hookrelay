@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hookrelay"
-version = "0.1.0"
+version = "0.2.0"
 description = "Reliable, signed webhook delivery: transactional outbox, Redis Streams workers, retries with jitter, circuit breakers, dead-letter replay"
 readme = "README.md"
 requires-python = ">=3.11"
