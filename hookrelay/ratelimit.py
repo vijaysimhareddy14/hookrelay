@@ -1,4 +1,4 @@
-"""Token-bucket rate limiter in Redis.
+"""Token-bucket rate limiter and daily usage quota in Redis.
 
 A Lua script makes read-refill-consume atomic, so it is correct with any
 number of API replicas sharing one Redis.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 from redis.asyncio import Redis
 
@@ -52,3 +53,43 @@ class RateLimiter:
             keys=[f"hookrelay:rl:{key}"], args=[self.rate, self.burst, int(time.time() * 1000), cost]
         )
         return Decision(bool(allowed), int(remaining), int(retry_ms) / 1000)
+
+
+# Increment only if under the limit, so rejected requests don't use up quota.
+_QUOTA_LUA = """
+local used = tonumber(redis.call('GET', KEYS[1]) or '0')
+local limit = tonumber(ARGV[1])
+if used + 1 > limit then
+  return {0, used}
+end
+used = redis.call('INCR', KEYS[1])
+if used == 1 then
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+return {1, used}
+"""
+
+
+@dataclass
+class QuotaDecision:
+    allowed: bool
+    used: int
+    limit: int
+    resets_in_s: int
+
+
+class DailyQuota:
+    """Fixed-window counter per tenant per UTC day (a billing-style limit, unlike
+    the token bucket, which smooths bursts)."""
+
+    def __init__(self, redis: Redis, limit: int):
+        self.redis, self.limit = redis, limit
+        self._script = redis.register_script(_QUOTA_LUA)
+
+    async def consume(self, tenant_id: str, now: datetime | None = None) -> QuotaDecision:
+        now = now or datetime.now(UTC)
+        midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        resets_in = max(1, int((midnight - now).total_seconds()))
+        key = f"hookrelay:quota:{tenant_id}:{now:%Y%m%d}"
+        allowed, used = await self._script(keys=[key], args=[self.limit, resets_in + 3600])
+        return QuotaDecision(bool(allowed), int(used), self.limit, resets_in)

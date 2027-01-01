@@ -29,6 +29,8 @@ class Settings:
     # Rate limiting (token bucket per API key)
     rate_limit_per_s: float = field(default_factory=lambda: float(os.environ.get("RATE_LIMIT_PER_S", "50")))
     rate_limit_burst: int = field(default_factory=lambda: int(os.environ.get("RATE_LIMIT_BURST", "100")))
+    # Usage quota: max new events per tenant per UTC day (0 = unlimited).
+    daily_event_quota: int = field(default_factory=lambda: int(os.environ.get("DAILY_EVENT_QUOTA", "0")))
 
     # Delivery
     delivery_timeout_s: float = field(default_factory=lambda: float(os.environ.get("DELIVERY_TIMEOUT_S", "10")))
