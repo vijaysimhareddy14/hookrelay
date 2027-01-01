@@ -15,6 +15,8 @@ from ..config import get_settings
 from ..ids import new_id
 from ..models import Delivery, DeliveryAttempt, Endpoint, Event, Outbox
 from ..observability import EVENTS_INGESTED
+from ..queue import get_redis
+from ..ratelimit import DailyQuota
 from .deps import Principal, get_session, rate_limited, require
 from .errors import ApiError
 from .filters import wants
@@ -46,6 +48,23 @@ async def _replay(session: AsyncSession, p: Principal, key: str, req_hash: str, 
     return EventAccepted(id=existing.id, deliveries=n or 0, idempotent_replay=True)
 
 
+async def _enforce_quota(p: Principal, response: Response) -> None:
+    limit = get_settings().daily_event_quota
+    if limit <= 0:
+        return
+    q = await DailyQuota(get_redis(), limit).consume(p.tenant_id)
+    headers = {"X-Quota-Limit": str(q.limit), "X-Quota-Remaining": str(max(0, q.limit - q.used))}
+    if not q.allowed:
+        EVENTS_INGESTED.labels("quota_exceeded").inc()
+        raise ApiError(
+            429,
+            "quota_exceeded",
+            f"daily event quota of {q.limit} reached; resets at 00:00 UTC",
+            {**headers, "Retry-After": str(q.resets_in_s)},
+        )
+    response.headers.update(headers)
+
+
 @router.post("/events", response_model=EventAccepted, status_code=202)
 async def ingest(
     body: EventIn,
@@ -58,7 +77,8 @@ async def ingest(
         raise ApiError(413, "payload_too_large", "payload exceeds the size limit")
     req_hash = _request_hash(body)
     if idempotency_key and (replay := await _replay(session, p, idempotency_key, req_hash, response)):
-        return replay
+        return replay  # replays don't count against the quota
+    await _enforce_quota(p, response)
 
     event = Event(
         id=new_id("evt"),
