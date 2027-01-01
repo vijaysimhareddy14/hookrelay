@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from anyio import to_thread
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..ids import new_id
-from ..models import Delivery, Endpoint, Event, Outbox
+from ..models import Delivery, DeliveryAttempt, Endpoint, Event, Outbox
 from ..security import UnsafeURL, generate_endpoint_secret, validate_target_url
 from .deps import Principal, get_session, require
 from .errors import ApiError
@@ -146,3 +146,51 @@ async def send_test_event(
     session.add(Outbox(delivery_id=delivery.id))
     await session.commit()
     return EventAccepted(id=event.id, deliveries=1)
+
+
+@router.get("/{endpoint_id}/stats")
+async def endpoint_stats(
+    endpoint_id: str,
+    hours: int = Query(24, ge=1, le=24 * 30),
+    p: Principal = Depends(require("viewer")),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Health of one endpoint over a time window: delivery outcomes, success rate
+    and response-time percentiles from the attempt log."""
+    ep = await _get(session, p, endpoint_id)
+    since = datetime.now(UTC) - timedelta(hours=hours)
+    by_status = dict(
+        (
+            await session.execute(
+                select(Delivery.status, func.count())
+                .where(Delivery.endpoint_id == ep.id, Delivery.created_at >= since)
+                .group_by(Delivery.status)
+            )
+        ).all()
+    )
+    durations = sorted(
+        (
+            await session.execute(
+                select(DeliveryAttempt.duration_ms)
+                .join(Delivery, Delivery.id == DeliveryAttempt.delivery_id)
+                .where(Delivery.endpoint_id == ep.id, DeliveryAttempt.created_at >= since)
+                .order_by(DeliveryAttempt.created_at.desc())
+                .limit(10_000)
+            )
+        ).scalars()
+    )
+
+    def pct(q: float) -> float | None:
+        return round(durations[min(len(durations) - 1, int(q * len(durations)))], 1) if durations else None
+
+    done = by_status.get("succeeded", 0) + by_status.get("failed", 0)
+    return {
+        "endpoint_id": ep.id,
+        "window_hours": hours,
+        "deliveries": {s: by_status.get(s, 0) for s in ("succeeded", "failed", "pending", "delivering")},
+        "success_rate": round(by_status.get("succeeded", 0) / done, 4) if done else None,
+        "attempts": len(durations),
+        "latency_ms": {"p50": pct(0.5), "p95": pct(0.95), "p99": pct(0.99)},
+        "circuit_open": bool(ep.circuit_open_until and ep.circuit_open_until > datetime.now(UTC)),
+        "consecutive_failures": ep.consecutive_failures,
+    }
