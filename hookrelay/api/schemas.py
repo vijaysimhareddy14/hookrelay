@@ -146,3 +146,14 @@ class DeliveryOut(BaseModel):
 
 class DeliveryDetail(DeliveryOut):
     attempt_log: list[AttemptOut] = []
+
+
+class ReplayIn(BaseModel):
+    since: datetime = Field(description="re-send events created at or after this time (ISO 8601)")
+    until: datetime | None = Field(None, description="optional upper bound; defaults to now")
+
+
+class ReplayOut(BaseModel):
+    endpoint_id: str
+    replayed: int
+    truncated: bool = Field(description="true if more than the per-call limit matched; call again with a later since")

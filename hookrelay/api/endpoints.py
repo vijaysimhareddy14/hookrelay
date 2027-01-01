@@ -15,8 +15,19 @@ from ..security import UnsafeURL, generate_endpoint_secret, validate_target_url
 from .deps import Principal, get_session, require
 from .errors import ApiError
 from .events import _request_hash
+from .filters import wants
 from .pagination import paginate
-from .schemas import EndpointCreated, EndpointIn, EndpointOut, EndpointPatch, EventAccepted, EventIn, Page
+from .schemas import (
+    EndpointCreated,
+    EndpointIn,
+    EndpointOut,
+    EndpointPatch,
+    EventAccepted,
+    EventIn,
+    Page,
+    ReplayIn,
+    ReplayOut,
+)
 
 router = APIRouter(prefix="/v1/endpoints", tags=["endpoints"])
 
@@ -194,3 +205,51 @@ async def endpoint_stats(
         "circuit_open": bool(ep.circuit_open_until and ep.circuit_open_until > datetime.now(UTC)),
         "consecutive_failures": ep.consecutive_failures,
     }
+
+
+REPLAY_LIMIT = 5_000
+
+
+@router.post("/{endpoint_id}/replay", response_model=ReplayOut)
+async def replay(
+    endpoint_id: str,
+    body: ReplayIn,
+    p: Principal = Depends(require("admin")),
+    session: AsyncSession = Depends(get_session),
+) -> ReplayOut:
+    """Bulk recovery after a customer outage: queue a fresh delivery of every
+    matching event in a time window to this endpoint, oldest first."""
+    ep = await _get(session, p, endpoint_id)
+    if not ep.enabled:
+        raise ApiError(409, "endpoint_disabled", "enable the endpoint before replaying")
+    until = body.until or datetime.now(UTC)
+    if body.since >= until:
+        raise ApiError(422, "invalid_window", "'since' must be earlier than 'until'")
+    rows = (
+        await session.execute(
+            select(Event.id, Event.event_type)
+            .where(Event.tenant_id == p.tenant_id, Event.created_at >= body.since, Event.created_at <= until)
+            .order_by(Event.id)
+            .limit(REPLAY_LIMIT + 1)
+        )
+    ).all()
+    truncated = len(rows) > REPLAY_LIMIT
+    now = datetime.now(UTC)
+    deliveries = [
+        Delivery(
+            id=new_id("dlv"),
+            tenant_id=p.tenant_id,
+            event_id=eid,
+            endpoint_id=ep.id,
+            status="pending",
+            attempts=0,
+            next_attempt_at=now,
+        )
+        for eid, etype in rows[:REPLAY_LIMIT]
+        if etype != PING_EVENT_TYPE and wants(ep.event_types, etype)
+    ]
+    session.add_all(deliveries)
+    await session.flush()
+    session.add_all([Outbox(delivery_id=d.id) for d in deliveries])
+    await session.commit()
+    return ReplayOut(endpoint_id=ep.id, replayed=len(deliveries), truncated=truncated)
