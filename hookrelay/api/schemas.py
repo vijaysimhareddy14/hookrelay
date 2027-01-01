@@ -70,11 +70,11 @@ class EndpointIn(BaseModel):
     @field_validator("event_types")
     @classmethod
     def _types(cls, v: list[str]) -> list[str]:
-        import re
+        from .filters import is_valid_filter
 
         for t in v:
-            if not re.match(EVENT_TYPE_PATTERN, t):
-                raise ValueError(f"invalid event type {t!r}")
+            if not is_valid_filter(t):
+                raise ValueError(f"invalid event type filter {t!r} (use exact types, 'order.*' or '*')")
         return sorted(set(v))
 
 

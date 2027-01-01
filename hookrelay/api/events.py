@@ -17,6 +17,7 @@ from ..models import Delivery, DeliveryAttempt, Endpoint, Event, Outbox
 from ..observability import EVENTS_INGESTED
 from .deps import Principal, get_session, rate_limited, require
 from .errors import ApiError
+from .filters import wants
 from .pagination import paginate
 from .schemas import AttemptOut, DeliveryDetail, DeliveryOut, EventAccepted, EventIn, EventOut, Page
 
@@ -92,7 +93,7 @@ async def ingest(
                 next_attempt_at=now,
             )
             for ep in endpoints
-            if not ep.event_types or body.event_type in ep.event_types
+            if wants(ep.event_types, body.event_type)
         ]
         session.add_all(deliveries)
         await session.flush()  # deliveries must exist before their outbox rows (FK)
