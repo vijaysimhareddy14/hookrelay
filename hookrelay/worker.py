@@ -26,7 +26,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 from anyio import to_thread
 from redis.asyncio import Redis
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from . import __version__
@@ -329,10 +329,51 @@ class Worker:
                 logger.exception("consumer %s error", name)
                 await asyncio.sleep(1)
 
+    async def purge_expired(self, batch: int = 1_000, max_batches: int = 50) -> dict[str, int]:
+        """Retention. Deletes, in small batches so no long locks are held:
+        - published outbox rows older than OUTBOX_RETENTION_HOURS (they'd otherwise grow forever)
+        - events older than RETENTION_DAYS whose deliveries are all finished; their
+          deliveries and attempts go with them via ON DELETE CASCADE.
+        Events with a delivery still pending or in flight are never deleted."""
+        now = datetime.now(UTC)
+        removed = {"outbox": 0, "events": 0}
+        outbox_cutoff = now - timedelta(hours=self.s.outbox_retention_hours)
+        for _ in range(max_batches):
+            async with self.sm() as s, s.begin():
+                ids = select(Outbox.id).where(Outbox.published_at < outbox_cutoff).limit(batch).scalar_subquery()
+                n = (await s.execute(delete(Outbox).where(Outbox.id.in_(ids)))).rowcount
+            removed["outbox"] += n
+            if n < batch:
+                break
+        if self.s.retention_days > 0:
+            event_cutoff = now - timedelta(days=self.s.retention_days)
+            unfinished = exists().where(Delivery.event_id == Event.id, Delivery.status.in_(("pending", "delivering")))
+            for _ in range(max_batches):
+                async with self.sm() as s, s.begin():
+                    ids = (
+                        select(Event.id)
+                        .where(Event.created_at < event_cutoff, ~unfinished)
+                        .limit(batch)
+                        .scalar_subquery()
+                    )
+                    n = (await s.execute(delete(Event).where(Event.id.in_(ids)))).rowcount
+                removed["events"] += n
+                if n < batch:
+                    break
+        if removed["outbox"] or removed["events"]:
+            log(logger, logging.INFO, "retention purge", **removed)
+        return removed
+
+    _last_purge: float = 0.0
+    PURGE_INTERVAL_S = 600
+
     async def _scheduler(self) -> None:
         await self.promote_retries()
         await self.reap_stuck()
         await self.update_gauges()
+        if time.monotonic() - self._last_purge > self.PURGE_INTERVAL_S:
+            self._last_purge = time.monotonic()
+            await self.purge_expired()
 
     async def start(self) -> list[asyncio.Task]:
         await ensure_group(self.redis)

@@ -40,6 +40,10 @@ class Settings:
     signature_tolerance_s: int = field(default_factory=lambda: int(os.environ.get("SIGNATURE_TOLERANCE_S", "300")))
     max_payload_bytes: int = field(default_factory=lambda: int(os.environ.get("MAX_PAYLOAD_BYTES", "262144")))
 
+    # Retention: events whose deliveries are all finished are deleted after this many days (0 = keep forever).
+    retention_days: int = field(default_factory=lambda: int(os.environ.get("RETENTION_DAYS", "30")))
+    outbox_retention_hours: int = field(default_factory=lambda: int(os.environ.get("OUTBOX_RETENTION_HOURS", "24")))
+
     # SSRF protection: refuse webhook targets on private networks (off only for local dev/tests)
     allow_private_targets: bool = field(default_factory=lambda: _bool("ALLOW_PRIVATE_TARGETS", False))
 
